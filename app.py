@@ -64,12 +64,36 @@ GRID_COLS: int = 20         # Horizontal grid divisions
 GRID_ROWS: int = 20         # Vertical grid divisions
 BLOCK_W: int = FRAME_W // GRID_COLS   # 32 px
 BLOCK_H: int = FRAME_H // GRID_ROWS  # 18 px
-MOTION_THRESHOLD: float = 15.0        # Mean pixel delta to trigger alert
+MOTION_THRESHOLD: float = 8.4        # Mean pixel delta to trigger alert (legacy, use MIN_CHANGED_PIXELS)
+PIXEL_NOISE_FLOOR: int = 15         # Per-pixel diff below this is sensor noise (0-255)
+MIN_CHANGED_PIXELS: int = 20        # Active-zone pixels exceeding noise floor to trigger alert
 NOTIFICATION_COOLDOWN: float = 8.0    # Seconds between successive notifications
 WORKER_SLEEP: float = 0.05            # ~20 FPS worker loop cap
 BASELINE_ALPHA: float = 0.02          # Rolling baseline EMA weight (≈50-frame window)
 GRID_LINE_COLOR: str = "#2a2a3a"      # Subtle dark-blue grid lines
 ACTIVE_CELL_COLOR: str = "#00e5ff"    # Cyan tint drawn on active cells
+
+
+# ──────────────────────────────────────────────────────────────
+# Utility
+# ──────────────────────────────────────────────────────────────
+def _resize_letterbox(
+    frame: np.ndarray, target_w: int, target_h: int,
+) -> np.ndarray:
+    """
+    Resize *frame* to fit within *target_w* × *target_h* while preserving
+    aspect ratio, then centre the result on a black canvas of that size.
+    """
+    h, w = frame.shape[:2]
+    scale = min(target_w / w, target_h / h)
+    new_w = int(w * scale)
+    new_h = int(h * scale)
+    resized = cv2.resize(frame, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
+    canvas = np.zeros((target_h, target_w, 3), dtype=np.uint8)
+    x_off = (target_w - new_w) // 2
+    y_off = (target_h - new_h) // 2
+    canvas[y_off:y_off + new_h, x_off:x_off + new_w] = resized
+    return canvas
 
 
 # ──────────────────────────────────────────────────────────────
@@ -418,7 +442,7 @@ class CameraWorker(threading.Thread):
 
     def __init__(
         self,
-        url: str,
+        source: str | int,
         root: ctk.CTk,
         canvas: "GridCanvas",
         on_stream_error: callable,
@@ -426,7 +450,7 @@ class CameraWorker(threading.Thread):
         threshold_var: tk.DoubleVar,
     ) -> None:
         super().__init__(daemon=True)
-        self.url = url
+        self.source = source
         self.root = root
         self.canvas = canvas
         self.on_stream_error = on_stream_error
@@ -472,96 +496,46 @@ class CameraWorker(threading.Thread):
         self,
         frame_gray_1ch: np.ndarray,
         active_mask_2d: np.ndarray,
-    ) -> float | None:
+    ) -> int | None:
         """
-        Return the mean motion intensity *inside active zones only*, or None.
+        Return the number of active-zone pixels whose brightness changed
+        meaningfully since the rolling baseline, or None on the first call.
 
-        Why grayscale-only comparison
-        ------------------------------
-        The baseline and current frame are compared in single-channel grayscale.
-        This eliminates false triggers from JPEG chroma noise and camera
-        auto-white-balance shifts, which affect colour channels independently
-        but average out in luminance.
+        Count-based detection: instead of averaging all zone pixels (which
+        dilutes sparse changes), count how many individual pixels exceed
+        PIXEL_NOISE_FLOOR.  This directly answers "did at least N pixels
+        change?" — exactly what you want for detecting small movement.
 
-        Why a rolling (adaptive) baseline
-        ----------------------------------
-        A static snapshot baseline accumulates error against slow scene changes:
-        lighting drift, camera auto-exposure settling, background movement (e.g.
-        trees in wind, TV screen). These cause the mean delta inside the zone to
-        creep upward and eventually cross the threshold even with no real motion.
-
-        The rolling baseline blends each incoming frame into the reference with
-        a small weight (BASELINE_ALPHA = 0.02), equivalent to a 50-frame
-        exponential moving average at 20 FPS (~2.5 seconds). Slow background
-        drift is absorbed; fast transient motion (a person walking) creates a
-        spike that the adapted baseline cannot follow in time, so it registers.
-
-        Formula:  baseline = (1 - α) * baseline  +  α * current_frame
-        OpenCV:   cv2.accumulateWeighted(src, dst, alpha)
-                  — dst must be float32; src is uint8, cast happens internally.
-
-        Why boolean-index mean instead of a full-frame mean
-        ----------------------------------------------------
-        np.mean(diff[active_mask_2d]) averages only the pixels inside active
-        cells. A full-frame mean would dilute real motion in a small zone to
-        near-zero (e.g. 10 active cells out of 400 total ≈ 2.5% of pixels),
-        requiring an impossibly low threshold to fire.
-
-        Why the baseline must be reset when the mask changes
-        -----------------------------------------------------
-        If the user repaints zones while monitoring, the active pixel set
-        changes. The old baseline contains values calibrated to the previous
-        zone geometry. Diffing new zone pixels against old zone baselines
-        produces random delta values unrelated to actual motion. The fix:
-        `_rebuild_mask()` in GridCanvas calls `canvas.request_baseline_reset`,
-        a threading.Event the Worker checks at the top of each frame.
-
-        Parameters
-        ----------
-        frame_gray_1ch : (FRAME_H, FRAME_W) uint8  current grayscale frame
-        active_mask_2d : (FRAME_H, FRAME_W) bool   True where zone is active
-
-        Returns
-        -------
-        float   mean pixel delta inside active zones (0.0–255.0)
-        None    if no active zones, or on the first call (baseline init frame)
+        A rolling EMA baseline (α=0.02, ~50-frame window) absorbs slow
+        lighting drift and auto-exposure settling, so baseline-relative
+        differences reflect genuine transient motion.
         """
         if not active_mask_2d.any():
             self._baseline_gray = None
             return None
 
         if self._baseline_gray is None:
-            # First valid frame: initialise the float32 rolling baseline.
-            # Cast to float32 because cv2.accumulateWeighted requires it.
             self._baseline_gray = frame_gray_1ch.astype(np.float32)
-            return None  # no delta on initialisation frame
+            return None
 
-        # ── Compute absolute delta vs rolling baseline ────────────────
-        # Convert baseline to uint8 for absdiff (avoids float comparison noise)
         baseline_u8: np.ndarray = np.clip(self._baseline_gray, 0, 255).astype(np.uint8)
-        diff: np.ndarray = cv2.absdiff(frame_gray_1ch, baseline_u8)  # (H,W) uint8
+        diff: np.ndarray = cv2.absdiff(frame_gray_1ch, baseline_u8)
 
-        # ── Mean delta inside active zones only ───────────────────────
-        # Boolean-index extracts only the zone pixels as a 1-D array.
-        # np.mean on that 1-D array is strictly zone-aware.
-        zone_delta: float = float(np.mean(diff[active_mask_2d]))
+        # Count active-zone pixels where |diff| exceeds the noise floor
+        changed_count = int(np.sum(diff[active_mask_2d] > PIXEL_NOISE_FLOOR))
 
-        # ── Roll the baseline forward (adaptive reference update) ─────
-        # accumulateWeighted: baseline = (1-α)*baseline + α*frame
-        # alpha=0.02 → ~50-frame EMA at 20 FPS ≈ 2.5 s adaptation window.
-        # This absorbs slow drift; fast motion creates a transient spike.
         cv2.accumulateWeighted(
             frame_gray_1ch, self._baseline_gray, BASELINE_ALPHA
         )
 
-        return zone_delta
+        return changed_count
 
     # ------------------------------------------------------------------
     # Thread entry point
     # ------------------------------------------------------------------
     def run(self) -> None:
         """Open stream, launch FrameGrabber, run throttled processing loop."""
-        cap = cv2.VideoCapture(self.url)
+        cap = cv2.VideoCapture(self.source)
         if not cap.isOpened():
             self.root.after(
                 0, self.on_stream_error,
@@ -587,9 +561,9 @@ class CameraWorker(threading.Thread):
                     time.sleep(0.01)
                     continue
 
-                # ── Resize to processing resolution ───────────────────
-                frame_color: np.ndarray = cv2.resize(
-                    raw_frame, (FRAME_W, FRAME_H), interpolation=cv2.INTER_LINEAR
+                # ── Resize to processing resolution (letterbox) ────────
+                frame_color: np.ndarray = _resize_letterbox(
+                    raw_frame, FRAME_W, FRAME_H,
                 )
 
                 # ── Snapshot cached masks (Fix 2: no per-frame rebuild) ─
@@ -632,12 +606,10 @@ class CameraWorker(threading.Thread):
                     # mask snapshot taken above — no second lock needed.
                     active_mask_2d: np.ndarray = mask[:, :, 0] == 255
 
-                    # Pass single-channel grayscale to _compute_motion.
-                    # Comparing luminance only eliminates false triggers from
-                    # JPEG chroma noise and auto-white-balance colour drift.
+                    # Count changed pixels exceeding noise floor inside zones.
                     motion_score = self._compute_motion(gray_1ch, active_mask_2d)
 
-                    if motion_score is not None and motion_score > self._threshold_var.get():
+                    if motion_score is not None and motion_score >= self._threshold_var.get():
                         now = time.monotonic()
                         if now - self._last_notification_time > NOTIFICATION_COOLDOWN:
                             self._last_notification_time = now
@@ -700,8 +672,7 @@ class MotionMonitorApp(ctk.CTk):
         # ── Left sidebar ─────────────────────────────────────────────
         sidebar = ctk.CTkFrame(self, width=220, corner_radius=0, fg_color="#0f0f1a")
         sidebar.grid(row=0, column=0, sticky="nsew")
-        sidebar.grid_propagate(False)
-        sidebar.grid_rowconfigure(10, weight=1)  # pushes items to top
+        sidebar.grid_rowconfigure(11, weight=1)  # pushes items to top
 
         # App title
         ctk.CTkLabel(
@@ -721,10 +692,21 @@ class MotionMonitorApp(ctk.CTk):
         # Separator label
         self._section_label(sidebar, "STREAM SOURCE", row=2)
 
-        # URL entry
-        ctk.CTkLabel(sidebar, text="Camera URL", font=ctk.CTkFont(size=11)).grid(
-            row=3, column=0, padx=16, pady=(4, 2), sticky="w"
+        # Camera source selector
+        self._source_var = tk.StringVar(value="IP Camera")
+        self._source_selector = ctk.CTkSegmentedButton(
+            sidebar,
+            values=["IP Camera", "Built-in", "USB"],
+            variable=self._source_var,
+            command=self._on_source_change,
+            width=188,
+            font=ctk.CTkFont(size=11),
         )
+        self._source_selector.grid(row=3, column=0, padx=16, pady=(4, 8), sticky="w")
+
+        # URL entry
+        self._url_label = ctk.CTkLabel(sidebar, text="Camera URL", font=ctk.CTkFont(size=11))
+        self._url_label.grid(row=4, column=0, padx=16, pady=(4, 2), sticky="w")
         self._url_var = tk.StringVar(value="http://192.168.1.100:8080/video")
         self._url_entry = ctk.CTkEntry(
             sidebar,
@@ -733,7 +715,7 @@ class MotionMonitorApp(ctk.CTk):
             placeholder_text="http://x.x.x.x:8080/video",
             font=ctk.CTkFont(size=11),
         )
-        self._url_entry.grid(row=4, column=0, padx=16, pady=(0, 8), sticky="w")
+        self._url_entry.grid(row=5, column=0, padx=16, pady=(0, 8), sticky="w")
 
         # Connect button
         self._connect_btn = ctk.CTkButton(
@@ -745,10 +727,10 @@ class MotionMonitorApp(ctk.CTk):
             hover_color="#1e5080",
             font=ctk.CTkFont(size=12, weight="bold"),
         )
-        self._connect_btn.grid(row=5, column=0, padx=16, pady=(0, 16), sticky="w")
+        self._connect_btn.grid(row=6, column=0, padx=16, pady=(0, 16), sticky="w")
 
         # Separator
-        self._section_label(sidebar, "MONITORING", row=6)
+        self._section_label(sidebar, "MONITORING", row=7)
 
         # Start / Stop toggle
         self._monitor_btn = ctk.CTkButton(
@@ -761,7 +743,7 @@ class MotionMonitorApp(ctk.CTk):
             hover_color="#1e6030",
             font=ctk.CTkFont(size=12, weight="bold"),
         )
-        self._monitor_btn.grid(row=7, column=0, padx=16, pady=(4, 8), sticky="w")
+        self._monitor_btn.grid(row=8, column=0, padx=16, pady=(4, 8), sticky="w")
 
         # Clear Grid button
         self._clear_btn = ctk.CTkButton(
@@ -773,37 +755,46 @@ class MotionMonitorApp(ctk.CTk):
             hover_color="#5a2020",
             font=ctk.CTkFont(size=12),
         )
-        self._clear_btn.grid(row=8, column=0, padx=16, pady=(0, 8), sticky="w")
+        self._clear_btn.grid(row=9, column=0, padx=16, pady=(0, 8), sticky="w")
 
         # Threshold control
-        self._section_label(sidebar, "SENSITIVITY", row=9)
+        self._section_label(sidebar, "SENSITIVITY", row=10)
 
         ctk.CTkLabel(
             sidebar,
             text="Motion Threshold",
             font=ctk.CTkFont(size=11),
-        ).grid(row=10, column=0, padx=16, pady=(4, 0), sticky="w")
+        ).grid(row=11, column=0, padx=16, pady=(4, 0), sticky="w")
 
-        self._threshold_var = tk.DoubleVar(value=MOTION_THRESHOLD)
+        self._threshold_var = tk.DoubleVar(value=MIN_CHANGED_PIXELS)
         self._threshold_slider = ctk.CTkSlider(
             sidebar,
             from_=2,
-            to=60,
+            to=200,
             variable=self._threshold_var,
             width=188,
             button_color="#00e5ff",
             button_hover_color="#00b8cc",
         )
-        self._threshold_slider.grid(row=11, column=0, padx=16, pady=(4, 2), sticky="w")
+        self._threshold_slider.grid(row=12, column=0, padx=16, pady=(4, 2), sticky="w")
 
         self._threshold_label = ctk.CTkLabel(
             sidebar,
-            textvariable=tk.StringVar(value="15"),
+            text=str(MIN_CHANGED_PIXELS),
             font=ctk.CTkFont(size=10),
             text_color="#00e5ff",
         )
-        self._threshold_label.grid(row=12, column=0, padx=16, pady=(0, 8), sticky="w")
+        self._threshold_label.grid(row=13, column=0, padx=16, pady=(0, 8), sticky="w")
         self._threshold_var.trace_add("write", self._on_threshold_change)
+
+        # Hint label
+        ctk.CTkLabel(
+            sidebar,
+            text="Click/drag on video\nto paint monitor zones",
+            font=ctk.CTkFont(size=9),
+            text_color="#444466",
+            justify="left",
+        ).grid(row=14, column=0, padx=16, pady=(16, 0), sticky="w")
 
         # Status bar at bottom of sidebar
         self._status_var = tk.StringVar(value="◉  Disconnected")
@@ -813,17 +804,8 @@ class MotionMonitorApp(ctk.CTk):
             font=ctk.CTkFont(size=10),
             text_color="#ff4444",
         )
-        self._status_label.grid(row=20, column=0, padx=16, pady=(0, 20), sticky="sw")
-        sidebar.grid_rowconfigure(20, weight=1)
-
-        # Hint label
-        ctk.CTkLabel(
-            sidebar,
-            text="Click/drag on video\nto paint monitor zones",
-            font=ctk.CTkFont(size=9),
-            text_color="#444466",
-            justify="left",
-        ).grid(row=13, column=0, padx=16, pady=(16, 0), sticky="w")
+        self._status_label.grid(row=21, column=0, padx=16, pady=(0, 20), sticky="sw")
+        sidebar.grid_rowconfigure(21, weight=1)
 
         # ── Center video canvas frame ─────────────────────────────────
         center = ctk.CTkFrame(self, fg_color="#07070f", corner_radius=0)
@@ -849,10 +831,18 @@ class MotionMonitorApp(ctk.CTk):
         Stop any existing worker, parse the URL, and launch a new CameraWorker.
         Performs lightweight URL validation before attempting a connection.
         """
-        url = self._url_var.get().strip()
-        if not url:
-            messagebox.showerror("Invalid URL", "Please enter a valid IP Webcam stream URL.")
-            return
+        source_type = self._source_var.get()
+
+        if source_type == "IP Camera":
+            url = self._url_var.get().strip()
+            if not url:
+                messagebox.showerror("Invalid URL", "Please enter a valid IP Webcam stream URL.")
+                return
+            source = url
+        elif source_type == "Built-in":
+            source = 0
+        elif source_type == "USB":
+            source = 1
 
         # Tear down existing worker if running
         self._disconnect()
@@ -862,7 +852,7 @@ class MotionMonitorApp(ctk.CTk):
 
         # Start the worker thread
         self._worker = CameraWorker(
-            url=url,
+            source=source,
             root=self,
             canvas=self.grid_canvas,
             on_stream_error=self._on_stream_error,
@@ -929,6 +919,15 @@ class MotionMonitorApp(ctk.CTk):
     def _on_clear_grid(self) -> None:
         """Deactivate all grid cells and signal the Worker to reset its baseline."""
         self.grid_canvas.clear_grid()   # internally calls _rebuild_mask → on_mask_change
+
+    def _on_source_change(self, selected: str) -> None:
+        """Show URL entry for IP Camera; hide for local cameras."""
+        if selected == "IP Camera":
+            self._url_label.grid()
+            self._url_entry.grid()
+        else:
+            self._url_label.grid_remove()
+            self._url_entry.grid_remove()
 
     def _on_threshold_change(self, *_) -> None:
         """Sync the threshold slider value to the display label."""
