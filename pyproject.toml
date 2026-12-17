@@ -1,0 +1,18 @@
+[project]
+name = "backeye"
+version = "0.2.0"
+description = "IP Webcam & V4L2 Motion Monitor for Linux (Hyprland / SwayNC)"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "customtkinter>=5.2.0",
+    "opencv-python>=4.8.0",
+    "numpy>=1.24.0",
+    "Pillow>=10.0.0",
+]
+
+[project.optional-dependencies]
+fallback-notify = ["plyer>=2.1.0"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

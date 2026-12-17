@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+APP_DIR="$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd)"
+PYTHON_BIN="${APP_DIR}/.venv/bin/python"
+
+if [[ ! -x "${PYTHON_BIN}" ]]; then
+    if command -v uv >/dev/null 2>&1; then
+        uv venv --system-site-packages "${APP_DIR}/.venv"
+        uv pip install --python "${PYTHON_BIN}" customtkinter packaging darkdetect
+    else
+        python3 -m venv --system-site-packages "${APP_DIR}/.venv"
+        "${PYTHON_BIN}" -m pip install customtkinter
+    fi
+fi
+
+exec "${PYTHON_BIN}" "${APP_DIR}/app.py" "$@"
